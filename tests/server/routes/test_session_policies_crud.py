@@ -3,13 +3,12 @@
 Routes: ``/v1/sessions/{session_id}/policies[/{policy_id}]``
 
 The session policies router is only mounted when ``create_app`` receives
-a ``policy_store``. These tests provide their own app/client that include it.
+a ``policy_store``. These tests use the shared policy app with a route-only client.
 """
 
 from __future__ import annotations
 
 from collections.abc import AsyncIterator
-from pathlib import Path
 from unittest.mock import patch
 
 import httpx
@@ -18,34 +17,10 @@ import pytest_asyncio
 from fastapi import FastAPI
 
 from omnigent.db.utils import generate_agent_id
-from omnigent.runtime.agent_cache import AgentCache
-from omnigent.server.app import create_app
 from omnigent.stores.agent_store.sqlalchemy_store import SqlAlchemyAgentStore
-from omnigent.stores.artifact_store.local import LocalArtifactStore
-from omnigent.stores.comment_store.sqlalchemy_store import SqlAlchemyCommentStore
 from omnigent.stores.conversation_store.sqlalchemy_store import (
     SqlAlchemyConversationStore,
 )
-from omnigent.stores.file_store.sqlalchemy_store import SqlAlchemyFileStore
-from omnigent.stores.policy_store.sqlalchemy_store import SqlAlchemyPolicyStore
-
-
-@pytest.fixture()
-def policy_app(runtime_init: None, db_uri: str, tmp_path: Path) -> FastAPI:
-    """Build a FastAPI app that includes the policy store."""
-    artifact_store = LocalArtifactStore(str(tmp_path / "artifacts"))
-    return create_app(
-        agent_store=SqlAlchemyAgentStore(db_uri),
-        file_store=SqlAlchemyFileStore(db_uri),
-        conversation_store=SqlAlchemyConversationStore(db_uri),
-        artifact_store=artifact_store,
-        agent_cache=AgentCache(
-            artifact_store=artifact_store,
-            cache_dir=tmp_path / "cache",
-        ),
-        comment_store=SqlAlchemyCommentStore(db_uri),
-        policy_store=SqlAlchemyPolicyStore(db_uri),
-    )
 
 
 @pytest_asyncio.fixture()
@@ -131,6 +106,50 @@ async def test_create_session_policy_unregistered_python(
         ),
     )
     assert resp.status_code == 400
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+async def test_create_session_cel_policy_rejects_expression_failing_on_a_phase(
+    client: httpx.AsyncClient, session_id: str
+) -> None:
+    """A CEL policy that cannot evaluate on some event type is not stored."""
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/policies",
+        json=_policy_payload(
+            name="unguarded_cel",
+            type="python",
+            handler="omnigent.policies.builtins.cel.cel_policy",
+            factory_params={
+                "expression": 'event.data.name == "sys_os_shell" ? {"result": "DENY"} : null'
+            },
+        ),
+    )
+    assert resp.status_code == 400
+    assert "fails to evaluate a request event" in resp.json()["error"]["message"]
+    listed = await client.get(f"/v1/sessions/{session_id}/policies")
+    assert [p for p in listed.json()["data"] if p["source"] == "session"] == []
+
+
+@pytest.mark.usefixtures("restore_recursion_limit")
+async def test_create_session_cel_policy_accepts_guarded_expression(
+    client: httpx.AsyncClient, session_id: str
+) -> None:
+    """A CEL policy that evaluates on every event type is stored."""
+    expression = (
+        'event.type == "tool_call" && event.data.name == "sys_os_shell"'
+        ' ? {"result": "DENY"} : null'
+    )
+    resp = await client.post(
+        f"/v1/sessions/{session_id}/policies",
+        json=_policy_payload(
+            name="guarded_cel",
+            type="python",
+            handler="omnigent.policies.builtins.cel.cel_policy",
+            factory_params={"expression": expression},
+        ),
+    )
+    assert resp.status_code == 200
+    assert resp.json()["factory_params"] == {"expression": expression}
 
 
 # ── GET /sessions/{session_id}/policies ───────────────────────────────

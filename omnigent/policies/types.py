@@ -29,7 +29,7 @@ and :class:`PolicyResult` from here (or from the
 from __future__ import annotations
 
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, Protocol, cast
 
@@ -78,6 +78,16 @@ _log = logging.getLogger(__name__)
 # (``omnigent.runner.app`` and ``omnigent.runtime.harnesses._scaffold``)
 # can't drift if the set of fail-closed phases changes.
 FAIL_CLOSED_PHASES: tuple[str, ...] = ("PHASE_TOOL_CALL", "PHASE_REQUEST")
+
+# Cumulative usage the policy engine reports before a session's first LLM call.
+INITIAL_USAGE: Mapping[str, float] = {
+    "input_tokens": 0,
+    "output_tokens": 0,
+    "total_tokens": 0,
+    "cache_read_input_tokens": 0,
+    "cache_creation_input_tokens": 0,
+    "total_cost_usd": 0.0,
+}
 
 
 @dataclass(frozen=True)
@@ -201,6 +211,20 @@ class EvaluationContext:
         ``llm:`` config. The client is shared across all policies
         in one engine; each call should pass ``model`` and
         ``connection_params`` from the engine's resolved config.
+    :param conversation_id: The conversation this evaluation belongs
+        to. Surfaced as ``event["context"]["conversation_id"]``.
+        ``None`` only in contexts with no engine.
+    :param conversation_title: The conversation's readable title
+        (``Conversation.title``). Surfaced as
+        ``event["context"]["conversation_title"]``. ``None`` when the
+        conversation has no title yet, or in contexts with no engine.
+    :param turn_final: On ``RESPONSE``, the runner relay sets ``True`` for
+        the final text segment of a successful turn and ``False`` for
+        intermediate segments or failed, cancelled, and incomplete turns.
+        ``None`` on other phases and paths that don't distinguish; response
+        policies should skip only explicit ``False`` to preserve those
+        callers. The relay skips empty and whitespace-only segments.
+        Surfaced as ``event["context"]["turn_final"]``.
     """
 
     phase: Phase
@@ -211,11 +235,14 @@ class EvaluationContext:
     session_state: dict[str, object] | None = None
     usage: dict[str, float] | None = None
     subtree_usage: dict[str, float] | None = None
-    user_daily_cost: dict[str, float | str] | None = None
+    user_daily_cost: list[dict[str, float | str | None]] | None = None
     model: str | None = None
     harness: str | None = None
     labels: dict[str, str] | None = None
     llm_client: PolicyLLMClient | None = None
+    conversation_id: str | None = None
+    conversation_title: str | None = None
+    turn_final: bool | None = None
 
 
 @dataclass(frozen=True)

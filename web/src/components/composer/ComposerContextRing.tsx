@@ -1,8 +1,21 @@
 import { Tooltip, TooltipContent, TooltipTrigger } from "@/components/ui/tooltip";
+import { formatTokenCount } from "@/lib/formatCost";
 import { cn } from "@/lib/utils";
 
 /** Circumference of the progress ring (r=5.5). */
 const RING_CIRCUMFERENCE = 2 * Math.PI * 5.5;
+
+/**
+ * Whole-number percentage of the context window used, clamped to 100, or
+ * ``null`` when either figure is unknown or the window is not positive.
+ */
+export function contextUsedPercent(
+  contextWindow: number | null,
+  tokensUsed: number | null,
+): number | null {
+  if (contextWindow == null || contextWindow <= 0 || tokensUsed == null) return null;
+  return Math.round(Math.min(tokensUsed / contextWindow, 1) * 100);
+}
 
 /**
  * Compact context-usage ring for the composer workspace bar.
@@ -25,13 +38,12 @@ export function ComposerContextRing({
   tokensUsed: number | null;
   className?: string;
 }) {
-  if (contextWindow == null || contextWindow <= 0 || tokensUsed == null) return null;
+  const usedPct = contextUsedPercent(contextWindow, tokensUsed);
+  if (contextWindow == null || tokensUsed == null || usedPct === null) return null;
 
-  const pct = Math.min(tokensUsed / contextWindow, 1);
   // Arc, %, label, and tooltip all encode context USED: a fresh session
   // shows an empty ring at 0% and the ring fills as context is consumed.
-  const usedArc = pct * RING_CIRCUMFERENCE;
-  const usedPct = Math.round(pct * 100);
+  const usedArc = Math.min(tokensUsed / contextWindow, 1) * RING_CIRCUMFERENCE;
 
   return (
     <Tooltip>
@@ -65,9 +77,10 @@ export function ComposerContextRing({
           </svg>
         </button>
       </TooltipTrigger>
-      <TooltipContent side="top" className="max-w-44 text-center text-sm">
-        <p className="tabular-nums">
-          {tokensUsed.toLocaleString()} / {contextWindow.toLocaleString()} tokens ({usedPct}% used)
+      <TooltipContent side="top" className="flex-col items-start gap-0 px-3 py-2 text-left text-sm">
+        <p className="tabular-nums text-ui leading-tight">{usedPct}% context used</p>
+        <p className="tabular-nums text-neutral-400 leading-tight dark:text-muted-foreground">
+          {formatTokenCount(tokensUsed)} / {formatTokenCount(contextWindow)} tokens
         </p>
       </TooltipContent>
     </Tooltip>
