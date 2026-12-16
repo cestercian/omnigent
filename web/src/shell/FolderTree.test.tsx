@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -38,9 +38,12 @@ import {
   ROW_META_SLOT_CLASS,
   ROW_STATUS_SLOT_CLASS,
 } from "./fileStatusUtils";
-import { FolderTree } from "./FolderTree";
+import { buildTree, FolderTree } from "./FolderTree";
 
-afterEach(cleanup);
+afterEach(() => {
+  cleanup();
+  vi.useRealTimers();
+});
 beforeEach(() => copyTextMock.mockClear());
 
 /** Render FolderTree (the "All" files tab) with defaults, overriding per test.
@@ -85,6 +88,103 @@ function dir(path: string, modifiedAt: number | null = null): WorkspaceFile {
     type: "directory",
   };
 }
+
+describe("buildTree", () => {
+  it.each([true, false])(
+    "keeps the first directory's lazy state and metadata (explicit first: %s)",
+    (explicitFirst) => {
+      const explicit = dir("parent", 100);
+      const nested = file("parent/child.txt");
+      const files = explicitFirst ? [explicit, nested] : [nested, explicit];
+      files.push(dir("parent", 200));
+      files.forEach(Object.freeze);
+      Object.freeze(files);
+
+      expect(buildTree(files)).toEqual([
+        {
+          type: "dir",
+          name: "parent",
+          path: "parent",
+          children: [{ type: "file", name: "child.txt", file: nested }],
+          ...(explicitFirst ? { modifiedAt: 100, lazy: true } : {}),
+        },
+      ]);
+    },
+  );
+
+  it("keeps same-named directories under distinct parents, file collisions, and duplicate files", () => {
+    const first = file("first/shared/child.txt");
+    const second = file("second/shared/child.txt");
+    const collision = file("first/shared");
+    const files = [second, first, collision, collision, dir("__proto__"), dir("constructor")];
+    const tree = buildTree(files);
+
+    expect(tree.map((node) => node.name)).toEqual(["__proto__", "constructor", "first", "second"]);
+    expect(tree[2]).toEqual({
+      type: "dir",
+      name: "first",
+      path: "first",
+      children: [
+        {
+          type: "dir",
+          name: "shared",
+          path: "first/shared",
+          children: [{ type: "file", name: "child.txt", file: first }],
+        },
+        { type: "file", name: "shared", file: collision },
+        { type: "file", name: "shared", file: collision },
+      ],
+    });
+    expect(tree[3]).toEqual({
+      type: "dir",
+      name: "second",
+      path: "second",
+      children: [
+        {
+          type: "dir",
+          name: "shared",
+          path: "second/shared",
+          children: [{ type: "file", name: "child.txt", file: second }],
+        },
+      ],
+    });
+  });
+
+  it.each(
+    ["explicit directories", "nested files", "mixed entries"].flatMap((layout) =>
+      [128, 256, 512].map((count) => ({ layout, count })),
+    ),
+  )("bounds sibling lookup work as a wide tree grows: $layout ($count)", ({ layout, count }) => {
+    const files = Array.from({ length: count }, (_, index) => {
+      const path = `folder-${String(index).padStart(4, "0")}`;
+      if (layout === "explicit directories") return [dir(path)];
+      if (layout === "nested files") return [file(`${path}/child.txt`)];
+      return [file(path), dir(path), file(`${path}/child.txt`)];
+    }).flat();
+    const originalFind = Array.prototype.find;
+    let siblingVisits = 0;
+    // Count predicate work, not elapsed time or the number of lookup calls.
+    const find = vi.spyOn(Array.prototype, "find").mockImplementation(function (
+      this: unknown[],
+      predicate,
+      thisArg,
+    ) {
+      return originalFind.call(this, (value, index, array) => {
+        siblingVisits += 1;
+        return predicate.call(thisArg, value, index, array);
+      });
+    });
+    let tree: ReturnType<typeof buildTree>;
+    try {
+      tree = buildTree(files);
+    } finally {
+      find.mockRestore();
+    }
+
+    expect(tree).toHaveLength(layout === "mixed entries" ? count * 2 : count);
+    expect(siblingVisits).toBeLessThanOrEqual(files.length * 8);
+  });
+});
 
 describe("FolderTree runner-offline state", () => {
   it("shows the reconnect hint when the runner went offline (session failed)", () => {
@@ -171,6 +271,7 @@ describe("FolderTree file size / download alignment", () => {
     const size = screen.getByText("2.0 KB");
     const slot = size.parentElement;
     expect(slot).toHaveClass("relative");
+    expect(size).toHaveClass("text-sm");
     // Size hides on hover but keeps its width to avoid a layout shift.
     expect(size).toHaveClass("group-hover:invisible");
 
@@ -239,6 +340,7 @@ describe("FolderTree trailing column", () => {
     const copyButtons = screen.getAllByRole("button", { name: /^Copy (path|folder path):/ });
     expect(copyButtons).toHaveLength(3);
     for (const button of copyButtons) {
+      expect(button).toHaveAttribute("data-size", "icon-sm");
       // The copy button lives inside the fixed-width trailing column...
       const slot = button.closest(`.${ROW_META_SLOT_CLASS}`);
       expect(slot, "every row's copy button must sit in the trailing column").not.toBeNull();
@@ -268,41 +370,90 @@ describe("FolderTree trailing column", () => {
   });
 });
 
-describe("FolderTree double-click to open a folder", () => {
-  it("re-roots onto the folder on double click, but only expands on a single click", () => {
-    // Finder's contract. A single click must keep working as the expand
-    // toggle -- if double click stole it, the tree would be unusable.
+describe("FolderTree directory affordance", () => {
+  it("shows the folder state at rest and swaps it for a directional chevron on hover", () => {
+    renderTree({ files: [dir("src")], conversationId: "conv_folder_affordance" });
+
+    const folderRow = screen.getByRole("button", { name: "src/" });
+    const closedFolder = folderRow.querySelector(".lucide-folder");
+    const chevron = folderRow.querySelector(".lucide-chevron-right");
+
+    expect(closedFolder).not.toBeNull();
+    expect(closedFolder?.parentElement).toHaveClass(
+      "group-hover/folder:opacity-0",
+      "group-focus-visible/folder:opacity-0",
+    );
+    expect(chevron).toHaveClass(
+      "opacity-0",
+      "group-hover/folder:opacity-100",
+      "group-focus-visible/folder:opacity-100",
+    );
+
+    fireEvent.click(folderRow);
+
+    expect(folderRow.querySelector(".lucide-folder-open")).not.toBeNull();
+    expect(folderRow.querySelector(".lucide-chevron-right")).toHaveClass("rotate-90");
+  });
+
+  it("uses the interface body-text token for file and folder names", () => {
+    renderTree({ files: [dir("src"), file("README.md")] });
+
+    for (const label of [screen.getByText("src/"), screen.getByText("README.md")]) {
+      expect(label).toHaveClass("text-ui");
+      expect(label).not.toHaveClass("md:text-sm");
+    }
+    expect(screen.getByText("src/")).not.toHaveClass("font-mono");
+    expect(screen.getByText("README.md")).not.toHaveClass("font-mono");
+  });
+
+  it("animates child rows before removing them on collapse", () => {
+    vi.useFakeTimers();
+    renderTree({
+      files: [file("src/app.ts")],
+      conversationId: "conv_folder_animation",
+    });
+
+    const folderRow = screen.getByRole("button", { name: "src/" });
+    fireEvent.click(folderRow);
+
+    expect(folderRow).toHaveAttribute("aria-expanded", "false");
+    expect(screen.getByText("app.ts").closest("[data-tree-motion]")).toHaveAttribute(
+      "data-tree-motion",
+      "exit",
+    );
+
+    act(() => vi.advanceTimersByTime(180));
+    expect(screen.queryByText("app.ts")).toBeNull();
+
+    fireEvent.click(folderRow);
+    expect(screen.getByText("app.ts").closest("[data-tree-motion]")).toHaveAttribute(
+      "data-tree-motion",
+      "enter",
+    );
+  });
+});
+
+describe("FolderTree double-click navigation", () => {
+  it("expands on single click and re-roots on double click", () => {
     const onNavigateDir = vi.fn();
     renderTree({ files: [dir("src"), file("README.md")], onNavigateDir });
 
     const folder = screen.getByRole("button", { name: "src/" });
 
     fireEvent.click(folder);
-    expect(onNavigateDir, "a single click must not re-root").not.toHaveBeenCalled();
+    expect(onNavigateDir).not.toHaveBeenCalled();
 
     fireEvent.doubleClick(folder);
     expect(onNavigateDir).toHaveBeenCalledWith("src");
   });
 
-  it("passes the path relative to the browsed root, not the bare folder name", () => {
-    // Nested rows must report their full path from the current root, or
-    // re-rooting from a deep row would land in the wrong directory.
+  it("passes a nested folder's relative path on double click", () => {
     const onNavigateDir = vi.fn();
     renderTree({ files: [file("src/components/Button.tsx")], onNavigateDir });
 
     fireEvent.doubleClick(screen.getByRole("button", { name: "components/" }));
 
     expect(onNavigateDir).toHaveBeenCalledWith("src/components");
-  });
-
-  it("leaves folders inert when no navigate handler is supplied", () => {
-    // The prop is optional; without it the row must still expand normally.
-    renderTree({ files: [dir("src")] });
-
-    const folder = screen.getByRole("button", { name: "src/" });
-    fireEvent.doubleClick(folder);
-
-    expect(folder).toBeInTheDocument();
   });
 });
 
@@ -445,6 +596,84 @@ describe("FolderTree directory search results", () => {
   });
 });
 
+describe("FolderTree change-status overlay", () => {
+  it("adds API-only created and deleted files to the tree with status badges", async () => {
+    lazyChildren.clear();
+    lazyChildren.set("src", [file("src/live.ts")]);
+    renderTree({
+      files: [dir("src")],
+      conversationId: "conv_change_overlay",
+      changedFiles: [
+        {
+          path: "new.ts",
+          name: "new.ts",
+          status: "created",
+          bytes: 12,
+          modified_at: null,
+          lines_added: null,
+          lines_removed: null,
+        },
+        {
+          path: "src/gone.ts",
+          name: "gone.ts",
+          status: "deleted",
+          bytes: null,
+          modified_at: null,
+          lines_added: null,
+          lines_removed: null,
+        },
+      ],
+    });
+
+    expect(screen.getByText("new.ts")).toHaveClass("text-green-500");
+    expect(screen.getByText("new.ts")).not.toHaveClass("font-semibold");
+    expect(screen.getByTitle("Added")).toHaveTextContent("A");
+
+    fireEvent.click(screen.getByRole("button", { name: "src/" }));
+    const deleted = await screen.findByText("gone.ts");
+    expect(deleted).toHaveClass("line-through");
+    expect(deleted).not.toHaveClass("text-destructive");
+    expect(deleted.closest("div.group")).toHaveClass("opacity-50");
+    expect(screen.getByTitle("Deleted")).toHaveTextContent("D");
+  });
+
+  it.each(["tree", "search"])(
+    "matches workspace changes to %s rows after re-rooting into a subfolder",
+    async (view) => {
+      const files = [file("app.ts", 2048, Math.floor(Date.now() / 1000) - 240)];
+      renderTree({
+        files,
+        ...(view === "search" && { searchQuery: "app", searchResults: files }),
+        browseLocation: "src",
+        sort: "recent",
+        changedFiles: [
+          {
+            path: "src/app.ts",
+            name: "app.ts",
+            status: "modified",
+            bytes: null,
+            modified_at: null,
+            lines_added: 5,
+            lines_removed: 2,
+          },
+        ],
+      });
+
+      expect(screen.getByText("app.ts").closest("span")).toHaveClass("text-amber-500");
+      expect(screen.getByTitle("Modified")).toHaveTextContent("M");
+      expect(screen.getByText("4m")).toBeInTheDocument();
+      expect(screen.queryByText("2.0 KB")).not.toBeInTheDocument();
+
+      fireEvent.focus(screen.getByRole("button", { name: /^app\.ts/ }));
+      const tooltip = await screen.findByRole("tooltip");
+      expect(tooltip).toHaveTextContent("src/app.ts");
+      expect(tooltip).toHaveTextContent("Modified");
+      expect(tooltip).toHaveTextContent("+5 −2");
+      expect(tooltip).toHaveTextContent("2.0 KB");
+    },
+  );
+});
+
 describe("FolderTree nested lazy loading", () => {
   beforeEach(() => {
     lazyChildren.clear();
@@ -529,5 +758,45 @@ describe("FolderTree default expansion on conversation switch", () => {
     expect(screen.getByText("b.ts")).toBeInTheDocument();
     expect(screen.queryByText("a.ts")).toBeNull();
     expect(screen.getByRole("button", { name: "beta/" })).toHaveAttribute("aria-expanded", "true");
+  });
+});
+
+describe("FolderTree truncated search", () => {
+  it("says the scan stopped early instead of a flat no-match when results were truncated", () => {
+    // A repo larger than the server's scan budget returns zero matches AND
+    // truncated=true; presenting that as "No files match" told users a file
+    // they could see on disk did not exist.
+    renderTree({ searchQuery: "reyden", searchResults: [], searchTruncated: true });
+
+    expect(screen.getByText(/No files match "reyden"/)).toHaveTextContent(
+      "the search stopped early, so results may be incomplete",
+    );
+  });
+
+  it("keeps the truncation note when every match is in a hidden directory", () => {
+    // The hidden-only branch replaces the results list with a "show hidden"
+    // prompt; a truncated scan still has to be distinguishable there.
+    renderTree({
+      searchQuery: "env",
+      searchResults: [file(".env")],
+      searchTruncated: true,
+    });
+
+    expect(screen.getByText(/in hidden directories/)).toHaveTextContent(
+      "Search stopped early — results may be incomplete.",
+    );
+  });
+
+  it("footnotes partial results when the scan was truncated", () => {
+    renderTree({
+      searchQuery: "main",
+      searchResults: [file("src/main.py")],
+      searchTruncated: true,
+    });
+
+    expect(screen.getByText("src/main.py")).toBeInTheDocument();
+    expect(
+      screen.getByText("Search stopped early — results may be incomplete."),
+    ).toBeInTheDocument();
   });
 });

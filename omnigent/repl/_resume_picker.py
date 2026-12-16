@@ -28,9 +28,9 @@ import sys
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol, TextIO
+from typing import TYPE_CHECKING, Literal, Protocol, TextIO
 
 if TYPE_CHECKING:
     from omnigent_client import OmnigentClient
@@ -75,12 +75,6 @@ from omnigent.native.native_coding_agents import native_coding_agent_for_wrapper
 # Small enough that a 24-line terminal shows the whole page; big enough
 # that a typical user finds their conversation in the first page.
 _PAGE_SIZE = 10
-
-# Backoff schedule for transient 429s on the picker's session-list
-# call. Two short retries keep a momentary rate-limit invisible to the
-# user; a persistent one still surfaces (as a typed error the caller
-# renders concisely, never a raw traceback).
-_SESSION_LIST_RETRY_DELAYS_S: tuple[float, ...] = (0.5, 1.0)
 
 _CANCEL_TOKEN = "cancel"
 
@@ -904,47 +898,36 @@ def _page_start_for_selection(selected_index: int) -> int:
     return (selected_index // _PAGE_SIZE) * _PAGE_SIZE
 
 
-async def _list_sessions_with_retry(
+async def _list_own_sessions(
     client: OmnigentClient,
     *,
     limit: int = 200,
     agent_id: str | None = None,
     agent_name: str | None = None,
     order: str = "desc",
+    kind: Literal["default", "sub_agent", "any"] | None = None,
 ) -> list[SessionListItem]:
-    """List the caller's own sessions with bounded retries on 429.
+    """List the caller's own sessions.
 
-    A transient rate-limit on the picker's single list call should not
-    abort the resume journey: retry on the short
-    :data:`_SESSION_LIST_RETRY_DELAYS_S` schedule and re-raise only
-    when the 429 persists past the last attempt. Every other error
-    propagates immediately — only the transient-by-definition status
-    is worth waiting out.
+    The CLI's client already waits out a rate limit, so a 429 that still reaches
+    here has outlived that wait and propagates.
 
     :param client: SDK client whose ``sessions.list`` to call.
     :param limit: Maximum number of session rows to fetch.
     :param agent_id: Scope to this agent; ``None`` lists across agents.
     :param agent_name: Scope to sessions whose bound agent has this name.
     :param order: Sort order forwarded to ``list``.
+    :param kind: Session kind filter; ``None`` keeps the server default.
     :returns: The session rows.
-    :raises omnigent_client.RateLimitedError: When every attempt was
-        rate-limited.
+    :raises omnigent_client.RateLimitedError: When the rate limit outlasted the client's wait.
     """
-    from omnigent_client import RateLimitedError
-
-    for delay_s in _SESSION_LIST_RETRY_DELAYS_S:
-        try:
-            return await client.sessions.list(
-                limit=limit,
-                agent_id=agent_id,
-                agent_name=agent_name,
-                order=order,
-                visibility="mine",
-            )
-        except RateLimitedError:
-            await asyncio.sleep(delay_s)
     return await client.sessions.list(
-        limit=limit, agent_id=agent_id, agent_name=agent_name, order=order, visibility="mine"
+        limit=limit,
+        agent_id=agent_id,
+        agent_name=agent_name,
+        order=order,
+        visibility="mine",
+        kind=kind,
     )
 
 
@@ -968,7 +951,7 @@ async def pick_conversation_from_sdk(
         has this name. Used for session-scoped agents that share a
         YAML name but intentionally do not share ``agent_id``.
     """
-    convos = await _list_sessions_with_retry(
+    convos = await _list_own_sessions(
         client,
         limit=200,
         agent_id=agent_id,
@@ -993,7 +976,10 @@ async def pick_conversation_by_wrapper_label_from_sdk(
     Wrapper invocations (claude-native today) upload a fresh agent
     bundle per session, so ``agents.get_by_name`` returns no canonical
     record — agent-id filtering can't be used. List the caller's own
-    sessions and filter by the wrapper label client-side.
+    sessions and filter by the wrapper label client-side. Native children
+    are listed too, but only for callers that pass ``host_id``: a child's
+    resumable host is inherited from its ancestry, so without a host to
+    compare against the picker keeps its top-level-only listing.
 
     Renders workspace metadata so the user can see which cwd each
     session was launched from -- claude --resume requires cwd parity
@@ -1003,24 +989,55 @@ async def pick_conversation_by_wrapper_label_from_sdk(
     (``~/.omnigent/claude-native/``); sessions created on a
     different machine will show as having no recorded cwd.
 
-    :param host_id: When set, keep only rows bound to this host (the
+    :param host_id: When set, keep only rows running on this host (the
         invoking machine). Native transcript and workspace state are
         host-local, so a wrapper session bound to another host is a
-        dead end in this picker — resuming it cannot work here. Rows
-        without a recorded ``host_id`` (never bound, or an older
+        dead end in this picker — resuming it cannot work here. A native
+        child inherits the host of its nearest bound ancestor; a child whose
+        ancestry is not fully listed is dropped because its host is unknown.
+        Rows without a recorded host (never bound, or an older
         server that predates the field) are kept: dropping them would
         hide resumable local sessions. ``None`` disables host
         filtering (explicit ``--resume <id>`` stays unrestricted for
         diagnostics / migration workflows — it never routes through
         this picker).
     """
-    all_convos = await _list_sessions_with_retry(client, limit=200, agent_id=None, order="desc")
+    all_convos = await _list_own_sessions(client, limit=200, agent_id=None, order="desc")
+    if host_id is not None:
+        # Children get their own page so they never displace top-level rows, and
+        # only host-scoped callers see them: their host comes from their ancestry.
+        children = await _list_own_sessions(
+            client, limit=200, agent_id=None, order="desc", kind="sub_agent"
+        )
+        listed = {c.id for c in all_convos}
+        all_convos = sorted(
+            [*all_convos, *(c for c in children if c.id not in listed)],
+            key=lambda c: getattr(c, "created_at", 0),
+            reverse=True,
+        )
+    rows_by_id = {c.id: c for c in all_convos}
+
+    def _resumable_here(c: SessionListItem) -> bool:
+        # A native child runs on the host of its nearest bound ancestor. The walk
+        # is bounded by the page size, so a corrupt parent cycle cannot hang it.
+        node: SessionListItem | None = c
+        for _ in range(len(rows_by_id)):
+            if node is None:
+                return False  # an ancestor is off-page, so ownership is unknown
+            if getattr(node, "host_id", None) is not None:
+                return node.host_id == host_id
+            parent_id = getattr(node, "parent_session_id", None)
+            if parent_id is None:
+                return True  # unbound root: never bound, or an older server
+            node = rows_by_id.get(parent_id)
+        return False
+
     convos = [
         c
         for c in all_convos
         if getattr(c, "labels", None)
         and c.labels.get(_CLAUDE_NATIVE_WRAPPER_LABEL_KEY) == wrapper_value
-        and (host_id is None or getattr(c, "host_id", None) is None or c.host_id == host_id)
+        and (host_id is None or _resumable_here(c))
     ]
     previews = await _collect_previews_async(client, convos)
     return pick_conversation(
@@ -1050,7 +1067,7 @@ async def pick_conversation_cross_agent_from_sdk(
     ``None`` skips this fallback when identity could not be resolved
     or the server runs without permissions.
     """
-    convos = await _list_sessions_with_retry(client, limit=200, agent_id=None, order="desc")
+    convos = await _list_own_sessions(client, limit=200, agent_id=None, order="desc")
     if owner_user_id is not None:
         convos = [c for c in convos if c.owner == owner_user_id]
     previews = await _collect_previews_async(client, convos)
@@ -1556,10 +1573,10 @@ async def _collect_previews_async(
 
     async def fetch_one(conv: _ConversationRow) -> tuple[str, _Preview | None]:
         try:
-            items = await client.sessions.list_items(conv.id, limit=10, order="desc")
+            page = await client.sessions.list_items(conv.id, limit=10, order="desc")
         except Exception:  # noqa: BLE001 — preview is best-effort, swallow per-conv errors
             return conv.id, None
-        return conv.id, _last_message_preview_from_dicts(items)
+        return conv.id, _last_message_preview_from_dicts(page.data)
 
     capped = conversations[:_PREVIEW_PREFETCH_CAP]
     pairs = await asyncio.gather(*(fetch_one(c) for c in capped))
@@ -1735,7 +1752,7 @@ def _format_when(created_at: int) -> str:
         return f"{delta // 3600}h ago"
     if delta < 7 * 86400:
         return f"{delta // 86400}d ago"
-    return datetime.fromtimestamp(created_at, tz=timezone.utc).astimezone().strftime("%b %d %H:%M")
+    return datetime.fromtimestamp(created_at, tz=UTC).astimezone().strftime("%b %d %H:%M")
 
 
 def _read_line_choice(in_: TextIO) -> str | None:

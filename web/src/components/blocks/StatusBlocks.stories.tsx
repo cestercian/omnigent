@@ -7,6 +7,7 @@ import {
   PolicyDeniedBanner,
   RetryIndicator,
   RoutingDecisionCard,
+  SAFETY_CHECK_UNAVAILABLE_CODE,
 } from "./StatusBlocks";
 
 const terminalError = [
@@ -49,6 +50,20 @@ export const RetryingImmediately: Story = {
 export const RetryingAfterDelay: Story = {
   render: () => (
     <RetryIndicator source="model stream" attempt={2} maxAttempts={4} delaySeconds={1.5} />
+  ),
+};
+
+export const WaitingForSafetyCheck: Story = {
+  render: () => (
+    <RetryIndicator
+      source="tool"
+      toolName="mcp__omnigent__sys_os_read"
+      attempt={2}
+      maxAttempts={4}
+      delaySeconds={2}
+      errorCode={SAFETY_CHECK_UNAVAILABLE_CODE}
+      errorMessage="Waiting for Claude Code's auto-mode safety check to approve mcp__omnigent__sys_os_read; the check is temporarily unavailable (for example, rate limited)."
+    />
   ),
 };
 
@@ -102,6 +117,22 @@ export const NonNativeAgentTurnError: Story = {
         name: "Polly ran into an error during this turn.",
       }),
     );
+  },
+};
+
+export const ProviderAuthRequired: Story = {
+  render: () => (
+    <ErrorBanner
+      message="Your Databricks model credential is unavailable or expired."
+      source="execution"
+      code="PROVIDER_AUTH_REQUIRED"
+      title="Sign in to continue"
+      cause="Omnigent could not obtain a model credential for this session."
+      remediation="ucode configure"
+    />
+  ),
+  play: async ({ canvasElement }) => {
+    await userEvent.click(within(canvasElement).getByTestId("error-pill"));
   },
 };
 
